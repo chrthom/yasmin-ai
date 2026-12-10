@@ -3,8 +3,14 @@
 Successor design to PR #80 (`.openclaude/` skill/agents/guard): GitHub Actions replaces the
 orchestrator (no cron tick, no `state.json`, no command-text guard); the agentic work
 (implement / review / fix, including merge-conflict resolution) stays with a real coding-agent
-harness — Mistral models via OpenCode — executed headless on the workflow runner, with its
-full local toolset (edit files, `npm run build`, `npm test`, `npm run lint`, `npx prettier`).
+harness — Mistral Vibe CLI in programmatic mode — executed headless on the workflow runner, with its
+full local toolset (edit files, `npm run build`, `npm test`, `npm run lint`).
+
+> **Harness migration (before December 1, 2026)**: Starting December 1, 2026, Mistral debits
+> usage from third-party harnesses against the smaller monthly API allowance rather than the
+> Vibe allowance. The role workflows migrated from OpenCode to the Vibe CLI in programmatic mode
+> (`vibe --prompt-file … --auto-approve`) so headless `MISTRAL_API_KEY` plan-key runs continue
+> drawing on the Vibe allowance.
 
 GitHub is the source of truth (issues, PRs, reviews, labels). The loop is fully event-driven:
 every dispatch follows a GitHub event; the chain is usually the GitHub event the previous
@@ -19,89 +25,76 @@ GitHub event
         ▼
 role workflow (reviewer / fixer / implementer)
   pre-step: gate + dedupe (dev-loop label, draft, needs-human, head SHA, iteration cap)
-  job:      checkout → Node 22 → npm ci → fetch trusted-main runner snapshot →
-             shared runner install → render prompt (budget injected) → shared runner run
-             (timeout + failure-streak / step / token watchdog on the JSON stream)
-  post-step: deterministic state machine from out/stream.ndjson + out/opencode.stderr
+  job:      checkout → Node 22 → npm ci → render prompt (budget injected) →
+            timeout --signal=TERM --kill-after=60 <time-limit+120> \
+              vibe --prompt-file out/<role>.rendered.md --auto-approve --trust \
+              --model "$VIBE_MODEL" --max-turns "$MAX_TURNS" --max-tokens "$MAX_TOKENS" \
+              --time-limit "$TIME_LIMIT_SEC" --output streaming --output-dir out
+  post-step: deterministic state machine from out/export.json + out/stream.ndjson + out/vibe.stderr
              (labels, escalation, failure classification)
 ```
 
-Agents never change PR state (draft/ready/labels) themselves: every state transition is a
-workflow post-step, auditable in the run log, enforceable in code. There is **no draft/ready
-state machine**: the loop does not flip PRs between draft and ready. Draft status is a human
-parking brake — draft PRs are simply never touched by the loop.
+Agents never change PR state (draft/ready/labels) or issue planning statuses themselves: every state
+transition is a workflow step or post-step, auditable in the run log, enforceable in code. There
+is **no draft/ready state machine**: the loop does not flip PRs between draft and ready. Draft
+status is a human parking brake — draft PRs are simply never touched by the loop.
 
-### Trusted shared runner and rollout
-
-The three role workflows fetch `.github/dev-loop/scripts/opencode-runner.sh` using the
-GitHub raw contents API with **`ref=main`**, after `npm ci` and before installation or any
-agent execution. The fetch prefers `DEV_LOOP_TOKEN_READONLY`, falling back to
-`DEV_LOOP_TOKEN`. It writes a snapshot to `$RUNNER_TEMP/dev-loop-opencode-runner.sh`,
-outside the checkout, and checks that it is nonempty with a shebang. Fetch or validation
-failure stops before the agent; there is no fallback to the PR's copy.
-
-Each invocation loads the snapshot into `runner` and executes `bash -eo pipefail -c
-"$runner" -- install` or `-- run out/<role>.rendered.md`. The active watchdog is thus
-already loaded before the agent can modify files. The shared script owns the pinned-v2
-installer/version check, optional websearch config, OpenCode invocation, timeout, JSON
-watchdog and output handling; workflows still own role-specific gates, credentials,
-budgets, prompt rendering, artifacts and post-processing.
-
-The watchdog signals the PID of this run's `timeout` supervisor, which forwards TERM to
-the agent's process group. It never matches process command-line text (the runner itself
-contains the OpenCode invocation in its `bash -c` argv). JSON filtering is unbuffered so
-limits interrupt a live stream. A watchdog stop preserves `rc=99` and
-`stopped_by_watchdog=true`, dumps stderr and exits the step successfully; a wall-clock
-timeout stays `rc=124`, and ordinary agent failures retain their exit code.
-
-**Compatibility contract:** the runner follows `main` at fetch time, while `MAX_TURNS`,
-`MAX_TOKENS`, `MAX_DENIED_STREAK`, `TIME_LIMIT_SEC`, `OPENCODE_VERSION`,
-`OPENCODE_CONFIG_DIR`, credentials and `GITHUB_OUTPUT` are supplied by the branch's
-workflow. The same applies to `out/<role>.rendered.md`, `out/stream.ndjson`,
-`out/opencode.stderr` and the `rc` / `stopped_by_watchdog` output names consumed by
-artifacts and post-steps. Future env/file/output contract changes must land on `main`
-first with backward-compatible support, before workflows on older branches or in-flight
-PRs begin using the new contract. An in-progress invocation keeps its loaded snapshot.
-
-**Initial rollout:** these modified workflows cannot run the agent until the runner file
-is merged to `main`; beforehand the fetch returns HTTP 404. Merge the runner and its
-workflow consumers together before dispatching feature-ref workflows. Pre-merge runs
-that do reach the fetch may produce expected pre-agent failure / `needs-human` noise;
-that is not a reason to use the untrusted PR copy. After merge, smoke-test implementer,
-reviewer and fixer on opted-in items. No end-to-end agent run has yet validated this
-initial rollout.
-
-## Opt-in: the `dev-loop` label
+## Opt-in & lifecycle gate: `dev-loop` label + `Todo` status
 
 The loop is opt-in, not opt-out. No workflow touches an issue or PR unless it carries the
-`dev-loop` label. The label is the first gate line in every workflow, evaluated before all
-other checks; if the label is absent, the run skips without side effects. Adding the label to
-an existing issue or PR starts the loop (`labeled` trigger); removing it stops the loop from
-picking the item up on future events.
+`dev-loop` label. On issues, the implementer additionally requires the native GitHub issue status
+to be **`Todo`** (`id = 3`): `Backlog` (`id = 2`) issues are never started even when they already
+carry `dev-loop`. Adding `dev-loop` to a `Todo` issue (`labeled` trigger) or moving a `dev-loop`
+issue to `Todo` (`status_changed` trigger) starts the implementer; removing `dev-loop` stops the
+loop from picking the item up on future events.
+
+Issues created before issue statuses were enabled keep `issue.status = null` (no status set).
+The gate treats a null status like any non-`Todo` status: `opened`/`reopened`/`labeled` events and
+`workflow_dispatch` are skipped, so adding `dev-loop` to such an issue alone never starts the loop.
+Setting any status on it fires `status_changed`, so setting `Todo` (with `dev-loop`) is the
+documented way to bring a pre-status issue into the loop.
+
+```
+Backlog / no status (ignored) ──[human sets Todo + dev-loop]──▶ Todo (implementer starts)
+                                                     │
+                                                     ▼ (implementer gate)
+                                                In progress ◀──────────────┐
+                                                     │                     │
+                                                     │ (reviewer CLEAN)    │ (reviewer start / red CI /
+                                                     ▼                     │  CHANGES_NEEDED / NEEDS_HUMAN)
+                                                 In review ────────────────┘
+                                                     │
+                                                     │ (human merges PR)
+                                                     ▼
+                                                   Done (GitHub auto-close)
+```
 
 ## Event map (final, agreed)
 
 | Trigger                                                                                                         | Fires                                                | Guard / notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `issues: [opened, reopened, labeled]`                                                                           | implementer                                          | requires `dev-loop` label; skip if a `vibe/issue-<N>-*` branch exists; `labeled: dev-loop` starts the loop on an existing issue. `needs-human` on an issue is informational only (parking = removing `dev-loop`, resume = re-adding it); there is no `unlabeled` trigger and no `needs-human` gate                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `pull_request: [opened, ready_for_review, synchronize, labeled, unlabeled]`                                     | reviewer                                             | skip if draft, or no `dev-loop` label, or `needs-human`; marker-dedupe on head SHA; **CI gate**: poll the head's check runs (bounded, fail open) — green + tip unchanged → review; red + tip unchanged → dispatch the fixer (no-findings CI-failure run) and skip; tip moved (e.g. `chore: auto-format` pushed by ci.yml) → skip, the push's `synchronize` re-offers on the new head. `opened`/`labeled` cover the implementer's ready PR (created non-draft, label added right after) and human opt-in on an existing PR                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `issues: [opened, reopened, labeled, status_changed]`                                                           | implementer                                          | requires `dev-loop` label AND `Todo` status (`id = 3`; `Backlog` and all other statuses skip; `workflow_dispatch` and Actions re-runs with `RUN_ATTEMPT > 1` also accept `In progress` `id = 4` so `retry=1`, job re-runs after pre-agent failures, and manual retries work after the first run moves the issue); skip if a `vibe/issue-<N>-*` branch exists; once gated, the implementer pre-step moves the issue to `In progress` (`id = 4`). `labeled: dev-loop` (on `Todo`) or `status_changed` to `Todo` (with `dev-loop`) starts the loop on an existing issue. `needs-human` on an issue is informational only (parking = removing `dev-loop`, resume = moving status back to `Todo` + re-adding `dev-loop` in either order); there is no `unlabeled` trigger and no `needs-human` gate |
+| `pull_request: [opened, ready_for_review, synchronize, labeled, unlabeled]`                                     | reviewer                                             | skip if draft, or no `dev-loop` label, or `needs-human`; marker-dedupe on head SHA; **CI gate**: poll the head's check runs (bounded, fail open) — green + tip unchanged → review; red + tip unchanged → dispatch the fixer (no-findings CI-failure run) and skip; tip moved (e.g. `chore: auto-format` pushed by ci.yml) → skip, the push's `synchronize` re-offers on the new head. **Merge-only skip**: a `synchronize` push verified from the git objects to introduce no branch-authored content — the head is already contained in `main` (fast-forward), or is a single two-parent merge commit of the pre-push head (`github.event.before`) with a `main`-contained second parent whose tree is byte-identical to the automatic merge (`git merge-tree --write-tree`, so hand-resolved merges keep their full review) — skips the agent review after the same CI watch: green + tip unchanged → skip (no marker review is posted; a later event re-runs the detection instead of deduping); red → the fixer dispatch above as usual; a consumable findings review standing on the pre-merge head keeps the full review (its fixer would otherwise skip on the moved head, and its safety assumption — the mover's `synchronize` re-reviews — is what the skip suppresses), and a marker review must exist on the pre-merge head (the branch side is verified; an unreviewed fresh head that absorbs a scan-dispatched merge keeps its full review instead of skipping its only review — fail closed to the full review on an unreadable poll). `opened`/`labeled` cover the implementer's ready PR (created non-draft, label added right after) and human opt-in on an existing PR                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `pull_request_review: [submitted]`                                                                              | fixer                                                | event payload gate, partitioned by review author AND shape (reviews are world-postable on a public repo, so the author is checked on both branches; the expected login is derived from `github.repository_owner`, not hardcoded - the repo owner is the human by definition): **owner-authored marker review** (`<!-- dev-loop-review -->` line 1) with `Verdict: CHANGES_NEEDED` → fixer, CLEAN/NEEDS_HUMAN → nothing; **owner-authored `COMMENT` review** (state matched case-insensitively: the webhook payload delivers lowercase, only the REST API returns uppercase) with a non-empty body → fixer treats body + inline comments as the human's findings (the owner cannot APPROVE/REQUEST_CHANGES on their own PRs - the loop opens PRs under the owner's PAT - so a comment review is the human's findings channel; informational reviews get replies and no push; owner APPROVE/CHANGES_REQUESTED bodies, possible on human-authored PRs opted into the loop, dispatch nothing); **empty-body submissions** (the fixer's own reply reviews and an owner's comment-only reviews alike - the job-level `if` cannot distinguish fresh threads from replies, so both are filtered) → nothing, pre-filtered by a job-level `if` before runner allocation (also prevents the fixer's own replies from cancelling a pending re-review, the PR #106 race; a human findings review must carry body text - see Human input channels); third-party reviews → nothing (injection surface: a forged marker shape by a non-owner starts nothing). The shape contract is load-bearing: every automated review must carry either the marker or an empty body - the fixer prompt forbids body-carrying review submissions by the fixer itself |
 | (reviewer's CI gate, red dispatch) `pull_request: [synchronize]` with red/failed checks on a `CONFLICTING` head | fixer (no-findings run: conflicts and/or failing CI) | conflict origin 1: the PR's own push made it conflicting - a conflicted head cannot produce green checks, so the reviewer's CI gate dispatches the fixer (one per head SHA). The fixer has **no** `synchronize` trigger of its own: it would race the reviewer for the shared `dev-loop-pr-<N>` concurrency slot on every fix push and cancel the pending re-review (observed on PR #106)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `push: [main]` + scan of open dev-loop PRs for `mergeable == CONFLICTING`                                       | fixer (conflict-only runs, dispatched)               | conflict origin 2: `main` moved under a ready PR; one scan per merge, one dispatch per conflicting PR (`review_id=none` sentinel; `UNKNOWN` mergeability re-listed boundedly, leftovers dispatched and re-checked live)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `pull_request: [unlabeled]` on `needs-human`                                                                    | resume (PRs only)                                    | fires BOTH the reviewer and the fixer (both list `unlabeled`): the reviewer re-reviews with a fresh budget, the fixer re-fixes the latest findings review. Both contend for the shared group's single running slot: the resume reviewer pends behind the running resume fixer, and any later shared-group entrant displaces a pending run (PR #115: the fixer's unchanged-head-FIXED chain dispatch displaced the pending resume reviewer ~3.5 min in; the chained run did review the head, so only the intended fresh-budget resume review was lost). The fixer's resume run therefore uses a distinct concurrency sub-group (`dev-loop-pr-<N>-resume`) so the two resume runs never contend with each other; a resume reviewer can still pend behind another shared-group occupant and be displaced by any later entrant. Issue-side resume is re-adding `dev-loop` (the `issues: [labeled]` implementer row above)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `push: [main]` + scan of open dev-loop PRs for `mergeable == CONFLICTING`                                       | fixer (conflict-only runs, dispatched)               | conflict origin 2: `main` moved under a ready PR; one scan per merge, one dispatch per conflicting PR (`review_id=none` sentinel; `UNKNOWN` mergeability re-listed boundedly, leftovers dispatched and re-checked live). The dispatched run attempts the merge in plain script — no agent — whenever the merge resolves cleanly and no consumable findings review stands on the head (that review's fixer merges `origin/main` itself); only a real conflict (or a red-CI run, or an unreadable state) reaches the agent                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `pull_request: [unlabeled]` on `needs-human`                                                                    | resume (PRs only)                                    | fires BOTH the reviewer and the fixer (both list `unlabeled`): the reviewer re-reviews with a fresh budget, the fixer re-fixes the latest findings review. Both contend for the shared group's single running slot: the resume reviewer pends behind the running resume fixer, and any later shared-group entrant displaces a pending run (PR #115: the fixer's unchanged-head-FIXED chain dispatch displaced the pending resume reviewer ~3.5 min in; the chained run did review the head, so only the intended fresh-budget resume review was lost). The fixer's resume run therefore uses a distinct concurrency sub-group (`dev-loop-pr-<N>-resume`) so the two resume runs never contend with each other; a resume reviewer can still pend behind another shared-group occupant and be displaced by any later entrant. Issue-side resume is moving status back to `Todo` + re-adding `dev-loop` (the `issues` implementer row above)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `issues: [closed]`                                                                                              | cost report                                          | gated on the `dev-loop` label and `state_reason == completed` (job-level `if` on the event payload; `not_planned`/`duplicate` closes skip before a runner is allocated). Sums the stream artifacts of every dev-loop run that served the issue and posts/edits the marker-deduped report comment (see below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `workflow_dispatch`                                                                                             | manual backstop                                      | re-tick on missed events; also the `/dev-loop status` equivalent; the cost-report backstop takes an issue number and re-checks the live close reason, so a retry can never post for a not-planned/duplicate close                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 Job-level event filters (all three role workflows): every role job carries an `if:` that
 skips events which can never start that role _before a runner is allocated_ — `labeled` for
-any label other than `dev-loop`, `unlabeled` for any label other than `needs-human`, and on
-the fixer an empty-body `pull_request_review` (reply-only submission — the human findings
-channel requires a body; the gate would skip it anyway — the fixer has no `synchronize`
-trigger at all, per the event map's conflict-origin-1 row). This keeps the loop's own state transitions (escalations adding/removing `needs-human`)
-from spawning gated no-op runs; the in-job gate remains as defense in depth and still enforces
-label/draft/fork/SHA rules against the live API state. On issues, `needs-human` is informational
-only: the implementer's escalation removes `dev-loop` (parking) and re-adding `dev-loop` resumes
-— there is no `unlabeled` trigger and no `needs-human` gate on the issue path.
+any label other than `dev-loop`, `status_changed` for any status other than `Todo` (`id = 3`),
+`opened`/`reopened`/`labeled` on issues whose status is not `Todo` (`id = 3`), `unlabeled` for any
+label other than `needs-human`, and on the fixer an empty-body `pull_request_review` (reply-only
+submission — the human findings channel requires a body; the gate would skip it anyway — the fixer
+has no `synchronize` trigger at all, per the event map's conflict-origin-1 row). This keeps the
+loop's own state transitions (moving issues to `In progress`/`In review`, escalations adding/removing
+`needs-human`) from spawning gated no-op runs; the in-job gate remains as defense in depth and
+still enforces label/status/draft/fork/SHA rules against the live API state. On issues,
+`needs-human` is informational only: the implementer's escalation removes `dev-loop` (parking) and
+moving the issue back to `Todo` + re-adding `dev-loop` resumes — there is no `unlabeled` trigger
+and no `needs-human` gate on the issue path.
 
 Human input channels (the owner acts under the same PAT login as the loop, so channels are
 partitioned by review shape, not identity alone):
@@ -186,20 +179,34 @@ Non-events by design:
 
 ## Post-step state machine (gates and post-steps, no agent involvement)
 
-| Post-step   | Condition                                                                                         | Action                                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| reviewer    | `Verdict: CHANGES_NEEDED`                                                                         | dispatch the fixer with the posted review's id (a direct chain: no GitHub event carries the review id; one of the chained dispatches enumerated in Non-events by design) |
-| reviewer    | `Verdict: NEEDS_HUMAN`                                                                            | label `needs-human` + marker escalation comment `@$REPO_OWNER` (the `github.repository_owner`-derived mention every escalation template uses)                            |
-| reviewer    | head SHA moved since review start                                                                 | re-dispatch reviewer (stale review is not acted on)                                                                                                                      |
-| reviewer    | head-SHA freshness poll errors                                                                    | post the review on the reviewed SHA + `::warning` (fail open; the stale-head protection is best-effort)                                                                  |
-| fixer gate  | advisory poll errors (head SHA, mergeability, CI state; pre-agent)                                | `::warning` + proceed (fail open — the fixer re-checks live; a skip would strand the reviewer's red-CI dispatch)                                                         |
-| fixer gate  | essential poll errors (review object, head branch, resume review id; pre-agent)                   | bounded retry, then label `needs-human` + marker escalation comment (never a silent no-findings degradation that strands findings)                                       |
-| fixer       | outcome `FIXED` with a moved head (findings fixed and/or conflicts resolved, merge commit pushed) | nothing — the push fires `synchronize`, which triggers the reviewer                                                                                                      |
-| fixer       | outcome `FIXED` with an unchanged head (findings verified resolved, or a failed push)             | chain the reviewer (its per-head marker dedupe bounds the duplicate; never an escalation — parking resolved PRs for no reason)                                           |
-| fixer       | outcome `FIXED` with an unknown head (freshness poll failed on either side)                       | chain the reviewer as if the head were unchanged + `::warning` (fail open; a genuinely pushed fix is covered by its own `synchronize`)                                   |
-| fixer       | outcome `WALL:`/budget stop                                                                       | label `needs-human` + escalation comment                                                                                                                                 |
-| implementer | outcome `finished`                                                                                | open a **ready** PR (`Closes #<N>`) with the `dev-loop` label; `ready_for_review` fires the first review                                                                 |
-| implementer | outcome `NO_PR`                                                                                   | comment questions on the issue + label `needs-human`                                                                                                                     |
+| Post-step   | Condition                                                                       | Action                                                                                                                                                                   |
+| ----------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| reviewer    | `Verdict: CLEAN`                                                                | add the `clean` label to the PR and move linked open same-repo issue(s) to **`In review`** (`id = 8`, best-effort; the loop's merge-ready signal for human verification/merge) |
+| reviewer    | `Verdict: CHANGES_NEEDED`                                                       | dispatch the fixer with the posted review's id (a direct chain: no GitHub event carries the review id; one of the chained dispatches enumerated in Non-events by design); drop the `clean` label if present and ensure linked open issue(s) are **`In progress`** (`id = 4`) |
+| reviewer    | `Verdict: NEEDS_HUMAN`                                                          | label `needs-human` + marker escalation comment `@$REPO_OWNER` (the `github.repository_owner`-derived mention every escalation template uses); drop the `clean` label if present and ensure linked open issue(s) are **`In progress`** (`id = 4`) |
+| reviewer    | head SHA moved since review start                                               | re-dispatch reviewer (stale review is not acted on)                                                                                                                      |
+| reviewer    | head-SHA freshness poll errors                                                  | post the review on the reviewed SHA + `::warning` (fail open; the stale-head protection is best-effort)                                                                  |
+| fixer gate  | advisory poll errors (head SHA, mergeability, CI state; pre-agent)              | `::warning` + proceed (fail open — the fixer re-checks live; a skip would strand the reviewer's red-CI dispatch)                                                          |
+| fixer gate  | essential poll errors (review object, head branch, resume review id; pre-agent) | bounded retry, then label `needs-human` + marker escalation comment (never a silent no-findings degradation that strands findings)                                       |
+| fixer       | outcome `FIXED` with a moved head (findings fixed and/or conflicts resolved, merge commit pushed) | nothing — the push fires `synchronize`, which triggers the reviewer                                                                                       |
+| fixer       | outcome `FIXED` with an unchanged head (findings verified resolved, or a failed push) | chain the reviewer (its per-head marker dedupe bounds the duplicate; never an escalation — parking resolved PRs for no reason)                                          |
+| fixer       | outcome `FIXED` with an unknown head (freshness poll failed on either side)     | chain the reviewer as if the head were unchanged + `::warning` (fail open; a genuinely pushed fix is covered by its own `synchronize`)                                   |
+| fixer       | outcome `WALL:`/budget stop                                                     | label `needs-human` + escalation comment                                                                                                                                 |
+| implementer | outcome `finished`                                                              | open a **ready** PR (`Closes #<N>`) with the `dev-loop` label; `ready_for_review` fires the first review                                                                 |
+| implementer | outcome `NO_PR`                                                                 | comment questions on the issue + label `needs-human`                                                                                                                     |
+
+Clean-label & `In review` lifecycle caveat: both signals are driven by review/CI activity —
+`clean` + `In review` are set on a `CLEAN` verdict, and `In progress` is restored whenever a new
+full AI review starts (including countering GitHub's preview PR-link auto-transition to `In review`
+on newly opened PRs), when the CI gate dispatches the fixer for red CI, when the iteration cap
+escalates, or when the agent fixer runs directly (e.g. human findings reviews or non-scripted
+conflict fixes; `merge_only` green-CI skips and clean scripted merges preserve an existing
+`In review` status). If a push
+lands after `CLEAN`, `clean` stays on the PR until the next verdict lands, while the reviewer gate
+immediately moves linked open issue(s) back to `In progress` until the new head finishes review.
+All issue status reads/writes use `DEV_LOOP_TOKEN` via the REST/GraphQL APIs (`gh issue view`/`edit`
+do not yet expose planning statuses) and fail open with a `::warning::` so preview API hiccups
+never block the loop; closed issues are never patched (setting an open status reopens an issue).
 
 The reviewer is never called twice for the same work: dispatches on the same PR serialize in
 the shared `dev-loop-pr-<N>` concurrency group, the head-SHA marker dedupe makes at most one
@@ -216,7 +223,7 @@ There is no separate merger role. The fixer's scope grows by merge-conflict reso
 - The fixer prompt checks `mergeable` first; a `CONFLICTING` PR is no longer an abort
   (`CONFLICTING` outcome removed) — the fixer merges `origin/main` into the PR branch with a
   merge commit, resolving both sides minimally, then proceeds to the findings (conflicts first:
-  `npm run build`/`npm test` cannot run meaningfully on a conflicted tree).
+  `npm run lint`/`npm test` cannot run meaningfully on a conflicted tree).
 - The conflict triggers dispatch the **same** fixer workflow with a conflict-only task: no
   open `CHANGES_NEEDED` review, only the conflict — both dispatch origins pass
   `review_id=none`, a sentinel the fixer gate resolves as an explicit no-findings run (an
@@ -237,6 +244,15 @@ There is no separate merger role. The fixer's scope grows by merge-conflict reso
 - Conflict-dispatch dedupe: one fixer run per head SHA — the dispatched conflict-only run
   re-checks `CONFLICTING` live and skips if the head has already moved (another fixer
   resolved it); the next push (or a manual `workflow_dispatch`) moves the head and re-offers.
+- **Scripted merge**: a no-findings run whose only work is merging `main` in (the push
+  scan's `CONFLICTING`/`UNKNOWN` dispatches; `MERGEABLE`-and-green runs skip above) performs
+  the merge in plain script when it resolves cleanly — fetch, `git merge --no-edit
+  origin/main`, tip re-check, push — and skips the agent entirely; only a real conflict
+  falls through to the agent. Excluded: red-CI runs (the agent is needed for the CI
+  failure) and runs with an unreadable CI/head state (fail open to the agent). The pushed
+  clean-merge shape is exactly what the reviewer's merge-only detection verifies, so its
+  `synchronize` re-enters the loop as a CI-watch-only head — this is the pair of changes
+  that keeps one merge to `main` from costing a full fix+review cycle per open PR.
 - Prompt rules carried over from the old merger role verbatim: "never rebase, merge commits
   only"; unresolvable conflicts end with `WALL: <reason>`.
 
@@ -249,13 +265,17 @@ verifies the claim against reality (head SHA moved) before relying on it.
   since the last escalation comment (per escalation epoch). At `MAX_ITERATIONS` (8), it
   deterministically labels `needs-human`, posts the escalation, dispatches nothing. Agents
   cannot see or negotiate the cap.
-- **Per-run budgets**: step cap / token cap on every role run, enforced by the stream
-  watchdog (plus the job `timeout-minutes` and `timeout(1)` as the wall-clock caps); a budget
-  stop escalates instead of chaining.
+- **Per-run budgets**: turn cap (`--max-turns`), token cap (`--max-tokens`), and deadline
+  (`--time-limit`) enforced natively by Vibe on every role run (plus `timeout(1)` and the job
+  `timeout-minutes` as outer wall-clock backstops); a budget stop escalates instead of chaining.
 - **Fixer completes only on `FIXED`**: `WALL:` or a limit-stop breaks the cycle; a successful
   fix re-enters the loop purely via its own `synchronize` event.
 - **One review per head SHA**: pre-step skips if a marker review with `commit_id == headRefOid`
-  exists; a push landing mid-review re-dispatches after the stale review completes.
+  exists; a push landing mid-review re-dispatches after the stale review completes. The one
+  exception is the merge-only skip above: a verified clean merge of `main` (or a
+  fast-forward into `main`'s history) with green CI posts no marker review and skips —
+  both sides of the merge were already reviewed — with a standing findings review on the
+  pre-merge head keeping the full review so its findings are re-surfaced.
 - **One fixer run per head SHA** (conflict path): the dispatched run re-checks `CONFLICTING`
   live and skips if the conflict is already resolved; the head-SHA-stale checks bound it.
 
@@ -348,16 +368,14 @@ Stays a pure gate: format-auto-fix, lint, typecheck, tests — unchanged. Additi
 - **Post-step script is a checked-in file**: the reviewer's post-step state machine lives
   in `.github/dev-loop/scripts/post-review.sh`, invoked as
   `run: bash .github/dev-loop/scripts/post-review.sh` - the workflow's `env:` block is its
-  only bridge for GitHub expression contexts (`OPENCODE_RC` carries
-  `steps.opencode.outputs.rc`; everything else arrives as a plain env var). Reason: GitHub
+  only bridge for GitHub expression contexts (`VIBE_RC` carries
+  `steps.vibe.outputs.rc`; everything else arrives as a plain env var). Reason: GitHub
   caps a `run:` block scalar at **21,000 chars**, and the inline version of the script sat
   within ~3.3k of that cap - crossing it makes GitHub reject the whole workflow file, a
   silent full-loop stall, because the loop's escalation machinery lives in that very
   workflow (observed live: a merge commit that pushed the inline version over the cap left
   the head without any Reviewer check-run until the next push). Future growth targets the
-  script file, never the YAML scalar. The shared installer/watchdog also lives in
-  `opencode-runner.sh`, keeping the three role workflows' `run:` blocks short; it is
-  executed from a trusted-main snapshot rather than the mutable PR checkout (see above).
+  script file, never the YAML scalar.
 - **Red CI heads skip the review**: the reviewer's CI gate dispatches the fixer directly
   (`review_id=none` sentinel = no-findings run: conflicts and/or failing CI checks; the fixer
   prompt fetches the failing check logs). An auto-format push never reaches the fixer this way —
@@ -375,8 +393,10 @@ allocated, and the gate re-checks the live issue state, so the `workflow_dispatc
 (a manual retry) can never post for a not-planned/duplicate close either.
 
 - **Run-to-issue association**: the three role workflows record their target in the artifact
-  name — `opencode-implementer-output-issue-<N>-<run_id>-<run_attempt>` for the implementer,
-  `opencode-(reviewer|fixer)-output-pr-<M>-…` for the PR roles — the only artifact metadata
+  name — `vibe-implementer-output-issue-<N>-<run_id>-<run_attempt>` for the implementer,
+  `vibe-(reviewer|fixer)-output-pr-<M>-…` for the PR roles (legacy `opencode-*` artifacts
+  from pre-migration runs of the same issue are also matched so cross-migration issues report
+  their true total) — the only artifact metadata
   that can be filtered without a download (run metadata carries neither the issue nor the
   dispatch inputs). The report resolves the issue's PRs two ways — cross-referenced PRs whose
   live body still carries a closing keyword reference (`Closes|Fixes|Resolves #<N>` or the
@@ -391,11 +411,13 @@ allocated, and the gate re-checks the live issue state, so the `workflow_dispatc
   them is not implemented). Runs whose
   artifacts predate the naming scheme are not attributable; the report then finds nothing and
   posts no comment, so the first reported issue is the first one fully served after the scheme.
-- **Aggregation**: per run, cost is the sum of `part.cost` and tokens the cost-weighted sum
-  (input + output + cache.write + 0.1 × cache.read, the cap semantics) over the
-  `step_finish` events in the run's `stream.ndjson` artifact — the same jq the role
-  post-steps use, per-run cost rounded to cents; the comment breaks the totals down per
-  role and links every run.
+- **Aggregation**: per run, Vibe artifacts read `cost_usd`, `usage.total_tokens` (cumulative
+  prompt + completion tokens), and `steps` from `out/export.json` (plus any spawned
+  `subagents` — counting that run only, matching the per-run summing semantics). Legacy
+  `opencode-*` artifacts fall back to `stream.ndjson` (sum of `part.cost`, cost-weighted
+  tokens `input + output + cache.write + 0.1 × cache.read`, and `step_finish` count).
+  Per-run cost is rounded to cents; the comment breaks the totals down per role and links
+  every run.
 - **Retention**: artifacts expire with the default retention (90 days); an issue closed
   after some of its artifacts expired reports over what remains and notes the unavailable
   count (the totals undercount those runs); if every matched artifact is unavailable, the
@@ -422,12 +444,12 @@ allocated, and the gate re-checks the live issue state, so the `workflow_dispatc
 .github/dev-loop/prompts/implementer.md    role prompts (ported from PR #80's agent definitions,
 .github/dev-loop/prompts/reviewer.md       minus gh-guard boilerplate; final line is a parseable
 .github/dev-loop/prompts/fixer.md          outcome: PR_URL|NO_PR:, VERDICT:, FIXED:|WALL:)
-.github/dev-loop/scripts/post-review.sh   reviewer post-step state machine (checked-in file, not
-                                           an inline run: scalar - GitHub caps run: at 21,000 chars
-                                           and the inline version sat within ~3.3k of it; the env:
-                                           block bridges expression contexts)
-.github/dev-loop/scripts/opencode-runner.sh shared installer, timeout, watchdog and outputs;
-                                           fetched from trusted main, never run from the PR copy
+.github/dev-loop/scripts/post-review.sh          reviewer post-step state machine (checked-in file, not
+                                                  an inline run: scalar - GitHub caps run: at 21,000 chars
+                                                  and the inline version sat within ~3.3k of it; the env:
+                                                  block bridges expression contexts)
+.github/dev-loop/scripts/sync-pr-issue-status.sh  best-effort PR-to-issue planning status sync
+                                                  (In progress / In review via GraphQL + REST PATCH)
 docs/dev-loop.md                           this plan / runbook
 ```
 
@@ -442,61 +464,44 @@ concurrency:
                                         # runs use the -resume sub-group (see event map)
   cancel-in-progress: false
 steps:
-  - uses: actions/checkout@v4
-  - uses: actions/setup-node@v4         # node 22, npm cache (mirrors ci.yml)
+  - uses: actions/checkout@v5
+  - uses: actions/setup-node@v5         # node 22, npm cache (mirrors ci.yml)
   - run: npm ci
-  - name: Fetch trusted opencode runner
-    env:
-      GH_TOKEN: ${{ secrets.DEV_LOOP_TOKEN_READONLY || secrets.DEV_LOOP_TOKEN }}
-    run: |
-      gh api -H 'Accept: application/vnd.github.raw+json' \
-        "repos/${GITHUB_REPOSITORY}/contents/.github/dev-loop/scripts/opencode-runner.sh?ref=main" \
-        > "$RUNNER_TEMP/dev-loop-opencode-runner.sh"
-      test -s "$RUNNER_TEMP/dev-loop-opencode-runner.sh" && head -1 "$RUNNER_TEMP/dev-loop-opencode-runner.sh" | grep -q '^#!' || {
-        echo "::error::Trusted opencode runner snapshot is empty or lacks a shebang"
-        exit 1
-      }
-  - name: Install opencode
-    env:
-      OPENCODE_VERSION: '2.0.26'
-    run: |
-      runner="$(cat "$RUNNER_TEMP/dev-loop-opencode-runner.sh")"
-      bash -eo pipefail -c "$runner" -- install
-  - name: Run opencode role
-    run: |
-      # Render .github/dev-loop/prompts/<role>.md with the budget values first.
-      runner="$(cat "$RUNNER_TEMP/dev-loop-opencode-runner.sh")"
-      bash -eo pipefail -c "$runner" -- run out/<role>.rendered.md
-    env:  # illustrative; use each workflow's actual role budgets and credentials
-      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
-      GH_TOKEN: ${{ secrets.DEV_LOOP_TOKEN }}  # reviewer prefers READONLY || TOKEN
-      DEV_LOOP_ARGS: <pr/issue number, branch, review id>
-      OPENCODE_CONFIG_DIR: <job-local dir>   # env var must be the only credential source
-      OPENCODE_DISABLE_AUTOUPDATE: 'true'
-      NO_PROXY: 127.0.0.1,localhost         # managed service binds a loopback port
-      MAX_TURNS: '400'
-      MAX_TOKENS: '4000000'
-      MAX_DENIED_STREAK: '3'
-      TIME_LIMIT_SEC: '3600'
-  - uses: actions/upload-artifact@v4     # rendered prompt + out/stream.ndjson + stderr:
-                                         # outcome, stop reason, cost, final message
+  - run: uv tool install --force --python cpython-3.14+gil "mistral-vibe==$VIBE_VERSION"
+  - run: render .github/dev-loop/prompts/<role>.md with the budget values, then:
+        timeout --signal=TERM --kill-after=60 "$((TIME_LIMIT_SEC + 120))" \
+          vibe --prompt-file "out/<role>.rendered.md" --auto-approve --trust \
+          --model "$VIBE_MODEL" --max-turns "$MAX_TURNS" --max-tokens "$MAX_TOKENS" \
+          --time-limit "$TIME_LIMIT_SEC" --output streaming --output-dir out \
+          > out/stream.ndjson 2> out/vibe.stderr
+        env:
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          GH_TOKEN: ${{ secrets.DEV_LOOP_TOKEN }}
+          DEV_LOOP_ARGS: <pr/issue number, branch, review id>
+          VIBE_HOME: <job-local dir>    # MISTRAL_API_KEY must be the only credential source
+          VIBE_TEST_DISABLE_KEYRING: '1'
+            (verified against mistral-vibe 3.1.5: `--prompt-file` + `--auto-approve`
+            runs headless without approval prompts; `--trust` grants temporary project
+            trust so repo-root `AGENTS.md` is loaded under an isolated `VIBE_HOME`;
+            `--output streaming` writes live JSON history entries to `out/stream.ndjson`
+            while `--output-dir out` writes `out/export.json` and copies the session
+            journal to `out/session/`. Job-local `$VIBE_HOME/config.toml` disables CI
+            update checks/telemetry and registers `zai-glm-5-3` with Mistral's model-card
+            pricing so `--model` always resolves and `export.json` reports `cost_usd`.
+            `VIBE_VERSION` is pinned and verified via `vibe --version`.)
+  - uses: actions/upload-artifact@v5     # out/ -> export.json, session/, stream.ndjson,
+                                         # vibe.stderr, <role>.rendered.md
   - run: <post-step: state machine per table above, using the PAT>
 ```
 
-The invocation is verified against OpenCode v2.0.26: `run` is non-interactive,
-`--standalone` avoids shared managed-service port state, and `--format json` emits live
-`step_start` / `step_finish` / `text` / `tool_use` events. Per-step `cost` and `tokens`
-(including cache read/write) appear on `step_finish`, so no export file is needed. The
-shared installer pins and verifies the version because the CLI surface changed
-substantially between majors (auth flags, provider config and service architecture).
-
-The reviewer posts its review **from the post-step** (reads the agent's verdict and cost
-out of `out/stream.ndjson`, composes the marker-prefixed JSON, `gh api` posts it), so the agent never needs
-review-writing API access.
+The reviewer posts its review **from the post-step** (reads the agent's verdict out of
+`out/stream.ndjson` — the last non-discarded assistant message — plus `out/export.json` for
+outcome and cost, composes the marker-prefixed JSON, `gh api` posts it), so the agent never
+needs review-writing API access.
 
 ## Secrets & settings
 
-- `MISTRAL_API_KEY` — Actions secret (masked in logs on public repo).
+- `MISTRAL_API_KEY` — Actions secret (Mistral plan key, masked in logs on public repo).
 - `DEV_LOOP_TOKEN` — fine-grained PAT, this repo only, `contents:write` + `pull-requests:write`
   (+ `issues:write` for the implementer's issue comments).
 - `needs-human` label as in PR #80; `dev-loop` label as the opt-in gate.
@@ -505,28 +510,31 @@ review-writing API access.
 
 ## Budgets and parameters
 
-Calibrate from the `out/stream.ndjson` artifacts after the first real runs; these are the starting caps
-(steps/tokens enforced by the stream watchdog — a cap hit kills `opencode run` and the
-post-step classifies rc 99; time enforced by `timeout(1)`, rc 124 — not a hang):
+Every role job pins `VIBE_VERSION` (`3.1.5`) and `VIBE_MODEL` (`zai-glm-5-3`). Turn, token and
+time limits are enforced natively by Vibe programmatic mode (`--max-turns`, `--max-tokens`,
+`--time-limit`, stopping with exit code `3` and outcome `turn_limit` / `token_limit` /
+`deadline` — never `--max-price`, which is omitted until plan-key pricing semantics are
+validated); `timeout(1)` (`TIME_LIMIT_SEC + 120`) and the job `timeout-minutes` remain as
+outer wall-clock backstops:
 
-| Role                              | steps (watchdog) | tokens (watchdog, cost-weighted) | time limit (`timeout(1)`) | job `timeout-minutes` | Rationale                                                                                                                                                                                                                                                                                                                                                                                          |
-| --------------------------------- | ---------------- | -------------------------------- | ------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| implementer                       | 800              | 6M                               | 5400                      | 105                   | the heaviest role: reads issue + AGENTS.md, full src, writes code + tests, runs build/test/lint. First live run used 71 steps / 3.03M tokens / $4.63 on a modest issue; with opencode prompt caching observed at 93-99% hit rate, steps are cheap (~10% input cost), so the step cap is a generous runaway guard (~7x the vibe-era 120-turn budget) and the 90-min deadline is the real constraint |
-| reviewer                          | 400              | 4M                               | 3600                      | 75                    | read-only but adversarial: reads diff + linked issue + prior reviews, runs build/test/lint once; calibrate from its first artifacts                                                                                                                                                                                                                                                                |
-| fixer (incl. conflict resolution) | 400              | 4M                               | 3600                      | 75                    | scoped to one review's findings and/or one conflict; usually well under. Conflict resolution is bounded work; a conflict-heavy run that cannot finish stops with `WALL:` like anything else                                                                                                                                                                                                        |
+| Role                              | `MAX_TURNS` (`--max-turns`) | `MAX_TOKENS` (`--max-tokens`, prompt + completion) | `TIME_LIMIT_SEC` (`--time-limit`) | job `timeout-minutes` | Rationale                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------------- | --------------------------- | -------------------------------------------------- | --------------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| implementer                       | 300                         | 10M                                                | 5400                              | 105                   | the heaviest role: reads issue + AGENTS.md, full src, writes code + tests, runs build/test/lint. Calibrated 2026-12-05 from the #983 budget stop (6M raw tokens in 19 min, ~70k tokens/step from a ~140k-token context, 86/800 steps — raw tokens count cached re-sends, so the token cap is runaway insurance, not a cost guard); honest runs so far: 27–137 steps / 615k–1.56M tokens, so the 300-turn cap is the loop/runaway guard and the 90-min deadline remains the real constraint |
+| reviewer                          | 300                         | 10M                                                 | 3600                              | 75                    | read-only but adversarial: reads diff + linked issue + prior reviews, runs build/test/lint once; calibrate from `export.json` artifacts; token cap calibrated 2026-12-05: `4M` → `10M` after the #978 reviewer budget stop (132 steps, 4.26M tokens, $1.06, on a 128-file migration PR)                                                                                                                                                                                                                                  |
+| fixer (incl. conflict resolution) | 300                         | 10M                                                 | 3600                              | 75                    | scoped to one review's findings and/or one conflict; usually well under; token cap aligned with the reviewer's `10M` (2026-12-05) — a fix round on a large PR reads the same bulk. Conflict resolution is bounded work; a conflict-heavy run that cannot finish stops with `WALL:` like anything else                                                                                                                                                                             |
 
-The token cap is cost-weighted: input + output + cache.write + 0.1 × cache.read —
-cached tokens count at their 10% billing rate, so the cap means "N uncached-equivalent
-tokens" and preserves the vibe-era cost semantics: a heavily cached, cheap, healthy run
-cannot blow it. The post-step reports the same sum, so artifacts calibrate against what
-the cap enforced. Token spend remains the direct measure of work; a token-cap
-hit is a truthful "this run consumed excessive tokens". A step-cap hit means the agent
-looped: the cap is deliberately far above any honest run. Hard ceiling independent of
-opencode: the GitHub job timeout (`timeout-minutes`) set 15 min above each time limit, so a
-wedged process cannot burn the 6-hour job limit. A time-limit hit is rc 124 with a complete
-event-stream transcript up to the kill. Expected real-world spend per happy-path PR
-(implement + 1–2 reviews + 1 fix + occasional conflict resolution): with caching, a fraction
-of the $5–15 uncached estimate; dry-run sessions measured ~$1.29 for 5.9M tokens.
+**Token semantics change**: Vibe's `--max-tokens` counts raw cumulative **prompt + completion
+tokens** (`usage.total_tokens` across the root session and any subagents), whereas the earlier
+watchdog used cost-weighted tokens (`input + output + cache.write + 0.1 × cache.read`). With
+prompt caching, raw `total_tokens` is larger per step than the old uncached-equivalent figure,
+so `MAX_TOKENS` should be calibrated against `out/export.json` after the first
+live runs (calibrated 2026-12-05: implementer raised `6M` → `10M` after the #983 implementer hit
+the cap 19 min into its 90-min budget — 86 steps, 6.03M tokens, $1.10, overwhelmingly cached
+re-sends of a ~140k-token context; reviewer/fixer raised `4M` → `10M` the same day after the #978 reviewer budget stop (132 steps, 4.26M tokens, $1.06, a 128-file migration PR)). Token spend remains the direct measure of work; a `token_limit` stop is a truthful
+"this run consumed excessive tokens". A `turn_limit` stop means the agent looped: the cap is
+deliberately far above any honest run. Hard ceiling independent of Vibe: the GitHub job
+timeout (`timeout-minutes`) set 15 min above each `--time-limit`, so a wedged process cannot
+burn the 6-hour job limit.
 
 **Budget awareness in the prompt**: each role prompt is rendered with its caps (the workflow
 pre-step injects `MAX_TURNS`, `TIME_LIMIT_MIN` (the job's wall-clock budget) into the prompt file via a template
@@ -535,53 +543,47 @@ tells the agent its turn budget and instructs it to plan accordingly: front-load
 issue/PR and `AGENTS.md`, implement, then reserve the last ~20% of the budget for running
 `npm run build`/`npm test`/`npm run lint` and fixing what they surface. If the agent believes
 it cannot finish within the budget, it must stop early with `WALL: <reason>` rather than
-run until the harness kills it — a deliberate stop yields a useful escalation, a budget hit
+run until the harness stops it — a deliberate stop yields a useful escalation, a budget hit
 does not. Caveat: agents cannot observe their live usage, so this is planning guidance, not
-a hard guarantee; the harness cap remains the enforcement and the two complement each other.
+a hard guarantee; the harness cap remains the enforcement and the two complement each other. The role prompts carry context-hygiene rules (truncate verbose command output, read large files in slices, never dump output you do not need): every step re-sends the whole context, so accumulated command output — not new content — dominates the raw token burn of a context-heavy run.
 
 ## Failure handling
 
 Principle: a failed role run never chains, never retries itself, and always leaves a visible
 GitHub trace. No silent stuck states. "Never retries itself" is scoped to the deterministic
-failure rows below (rc 99, rc 124 — never auto-retried; rc 1 stays escalated outside its
-provider-infra signature); the two exceptions, each presumed transient and auto-retried once
-via `workflow_dispatch` before escalating, are the unparseable-outcome row (exit 0 without a
-contract line) and the provider-infra row (exit 1 without an outcome line plus a `provider.*`
-stream event and a clean stderr). Every failure path ends in exactly one of:
+failure rows below (`rc 1`, `rc 3`, `rc 124` — never auto-retried); the two exceptions, each
+presumed transient and auto-retried once via `workflow_dispatch` (`retry=1`) before
+escalating, are `rc 0` with an unparseable outcome and `rc 2` (`infrastructure_failure`).
+Every failure path ends in exactly one of:
 (a) a `needs-human` label + marker escalation comment (`@$REPO_OWNER`, reason, pointers),
 (b) a benign no-op, or (c) an Actions-visible failed run that the dispatch backstop can re-tick.
 
-The opencode exit code and the event stream (`out/stream.ndjson` + `out/opencode.stderr`)
-are the discriminators. Opencode v2.0.26 exit codes (measured): 0 finished, 1 config or
-infrastructure failure **or a session that recorded (recovered) tool errors** — v2.0.26
-exits 1 whenever any tool call errored, even when the agent recovered and completed its
-work with a valid contract line (observed on the #98/#99 loop: failed `websearch`/`webfetch`
-calls, no search-provider key configured, flip an otherwise successful run to rc 1; the
-role jobs now pass `TAVILY_API_KEY` and pin `"websearch": {"provider": "tavily"}` in the
-job-local `opencode.jsonc` when the secret is set, so websearch/webfetch work headless). The
-post-steps therefore treat rc 1 as finished **iff** the final message parses the role's
-outcome contract (`PR_URL:`/`NO_PR:`/`WALL:`, `VERDICT:`, `FIXED:`/`WALL:`), and escalate
-only when it does not. Remaining exit codes: 124 deadline (`timeout(1)`), 130 killed by
-signal, 99 watchdog kill (convention of this workflow, not opencode's):
+The Vibe exit code and `out/export.json` (plus `out/stream.ndjson` and `out/vibe.stderr`)
+are the discriminators. Vibe programmatic mode exit codes:
+- `0` (`finished`): agent completed its turn; parse the outcome contract from the final assistant message in `out/stream.ndjson`.
+- `1` (`usage_error`, `config_error`): run could not start as asked (bad flag, unknown model, invalid API key); deterministic, never auto-retry.
+- `2` (`infrastructure_failure`): model API (after retries) or runtime failed; transient, single auto-retry via `workflow_dispatch` (`retry=1`).
+- `3` (`turn_limit`, `token_limit`, `price_limit`, `deadline`, `terminated`, `length`, `refusal`): agent stopped without finishing; escalate naming the `outcome`, never auto-retry.
+- `124`: outer `timeout(1)` backstop killed the process; escalate, never auto-retry.
 
-| What failed                                                              | Detection                                                                                                                                                                                                            | Handling (post-step, in code)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| model API outage / runner infra                                          | exit 1, no outcome line, a top-level `provider.*` error event in the stream and no `Error:` signature in stderr (observed on the #122 loop: `provider.invalid-output`, empty stderr, the agent productively mid-run) | fixer: one-shot auto-retry via `workflow_dispatch` (retry=1, moved_by_fix from push evidence), on the retried run escalate with reason + run link - the provider event plus the clean stderr is the transient signature; reviewer/implementer: escalate only, manual retry stays available via the `workflow_dispatch` retry input. Other rc=1 shapes (connection errors that only surface in stderr, usage/config `Error:` lines) stay escalated everywhere: without the stream event the transient/deterministic split is not observable                 |
-| budget hit (steps/tokens)                                                | watchdog kills opencode after the cap, rc 99                                                                                                                                                                         | escalate: label `needs-human`, comment the caps + cost summed from `step_finish` events, link the artifact. Never auto-retry: a budget hit means the task, not the run, is the problem. Step cap = agent looped; token cap = run consumed excessive tokens                                                                                                                                                                                                                                                                                                 |
-| deadline                                                                 | rc 124 from `timeout(1)`                                                                                                                                                                                             | escalate with cost from the stream; never auto-retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| wall-clock timeout (belt above the time limit)                           | job killed by `timeout-minutes` (no opencode exit code)                                                                                                                                                              | red run; the re-run backstop covers it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| usage/config error (bad flag, missing API key)                           | exit 1 (`Error: ...` in stderr)                                                                                                                                                                                      | escalate; deterministic, a retry fails the same way                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| tool-failure loop (agent retries failing commands)                       | watchdog kills opencode after N consecutive failed tool calls (`state.status == "failed"`, or non-zero shell exit in `state.metadata.metadata.exit`)                                                                 | escalate: the agent could not use its tools; a full budget spent on failing calls is pure waste (this happened on the first live run)                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| agent finished but outcome unparseable                                   | exit 0, final `text` event doesn't match the contract                                                                                                                                                                | one-shot auto-retry via `workflow_dispatch` (retry=1; the fixer's retry also passes `moved_by_fix`, the first attempt's head-before/after observation plus push evidence from its event stream, so the retry's stale-review skip stays attribution-aware for human reviews - a marker review plain-skips on any moved head, and the mover's `synchronize` re-review re-derives its findings); on the retried run escalate with reason "unparseable outcome (retry exhausted)" + link to the transcript artifact; the transcript is preserved for diagnosis |
-| agent reported `WALL:` / `NO_PR:`                                        | exit 0, parseable                                                                                                                                                                                                    | the designed escalation: implementer comments its questions on the issue + labels it; fixer escalates on the PR                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| workflow step failed _outside_ opencode (npm ci, install, push rejected) | step exit code                                                                                                                                                                                                       | normal Actions red run: visible on the run, GitHub can "re-run failed jobs"; if the same step fails twice (run attempt > 1), escalate instead of leaving it red silently                                                                                                                                                                                                                                                                                                                                                                                   |
+| What failed                                                             | Detection                                                                               | Handling (post-step, in code)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| model API outage / runtime failure                                      | `rc 2` (`infrastructure_failure` in `export.json`)                                      | one-shot auto-retry via `workflow_dispatch` (`retry=1`; the fixer's retry also passes `moved_by_fix` from push evidence in `out/stream.ndjson`), on the retried run escalate with reason + cost + run link                                                                                                                                                                                                                                                                                                                                                           |
+| budget / length / refusal stop                                          | `rc 3` (`turn_limit`, `token_limit`, `price_limit`, `length`, `refusal` in `export.json`) | escalate: label `needs-human` (or park issue), comment naming the `outcome` token, step/token counts and `cost_usd` from `export.json`, link the vibe output artifact. Never auto-retry                                                                                                                                                                                                                                                                                                                                                                            |
+| deadline                                                                | `rc 3` (`deadline` / `terminated` in `export.json`) or `rc 124` from outer `timeout(1)` | escalate naming the outcome/rc and cost from `export.json`; never auto-retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| wall-clock timeout (belt above the time limit)                          | job killed by `timeout-minutes` (no Vibe exit code)                                     | red run; the re-run backstop covers it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| usage/config error (bad flag, unknown model, missing/invalid API key)   | `rc 1` (`usage_error` / `config_error` in `export.json`, error in `vibe.stderr`)        | escalate; deterministic, never auto-retry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| agent finished but outcome unparseable                                  | `rc 0`, final non-discarded assistant message in `out/stream.ndjson` doesn't match contract | one-shot auto-retry via `workflow_dispatch` (`retry=1`; the fixer's retry also passes `moved_by_fix`, the first attempt's head-before/after observation plus push evidence from `out/stream.ndjson`, so the retry's stale-review skip stays attribution-aware for human reviews - a marker review plain-skips on any moved head, and the mover's `synchronize` re-review re-derives its findings); on the retried run escalate with reason "unparseable outcome (exit 0, final message does not match the contract; retry exhausted)" + link to the vibe output artifact |
+| agent reported `WALL:` / `NO_PR:`                                       | `rc 0`, parseable                                                                       | the designed escalation: implementer comments its questions on the issue + labels it; fixer escalates on the PR                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| workflow step failed _outside_ Vibe (npm ci, install, push rejected)    | step exit code (`rc` empty)                                                             | normal Actions red run: visible on the run, GitHub can "re-run failed jobs"; if the same step fails twice (run attempt > 1), escalate instead of leaving it red silently                                                                                                                                                                                                                                                                                                                                                                                           |
 
 Per-role specifics:
 
 - **implementer fails** → nothing exists yet on GitHub except the issue. Post-step comments on
-  the issue ("dev-loop implementer failed: <reason>, run: <link>") and labels it `needs-human`.
-  The issue is never lost; re-adding the `dev-loop` label re-triggers the implementer with a
-  fresh budget (the escalation removed it to park the issue).
+  the issue ("dev-loop implementer failed: <reason>, run: <link>"), removes `dev-loop` to park it,
+  and labels it `needs-human` (the issue stays in `In progress`). The issue is never lost; moving its
+  status back to `Todo` and re-adding the `dev-loop` label (or running `workflow_dispatch`)
+  re-triggers the implementer with a fresh budget.
 - **reviewer fails** → the PR sits ready-for-review with no review. Post-step comments
   on the PR with the failure reason. Human can re-run the job or push a trivial change to
   re-trigger `synchronize`. A ready PR without a review stays unmergeable by review policy,
@@ -617,8 +619,10 @@ which is also the recovery path if a webhook event was ever missed.
 
 ## Acceptance criteria
 
-- A `dev-loop`-labeled open issue becomes a ready PR without human interaction; CI passes.
-- No workflow touches an issue or PR without the `dev-loop` label.
+- A `dev-loop`-labeled open issue in status `Todo` becomes a ready PR without human interaction;
+  CI passes. `Backlog` issues are never started automatically.
+- No workflow touches an issue or PR without the `dev-loop` label; the implementer moves started
+  issues to `In progress`, and the reviewer moves linked open issues to `In review` on `CLEAN`.
 - Review runs exactly once per head SHA; pushes to draft PRs never trigger it; a `needs-human`
   label parks the item; drafts are the human parking brake and the loop never flips them.
 - A push to a ready PR (fix commits or CI auto-format) triggers re-review via `synchronize`;
@@ -630,6 +634,6 @@ which is also the recovery path if a webhook event was ever missed.
   or the synchronize/push conflict-only path), and the push is re-reviewed.
 - On PRs, `needs-human` parks the item; removing it resumes it with a fresh budget. On issues,
   `needs-human` is informational only: the implementer's escalation parks the issue by removing
-  `dev-loop`, and re-adding `dev-loop` resumes it with a fresh budget.
+  `dev-loop`, and moving it back to `Todo` + re-adding `dev-loop` resumes it with a fresh budget.
 - Every role run is bounded by the step/token caps and the job timeout; the transcript
   artifact preserves what happened within those bounds.
