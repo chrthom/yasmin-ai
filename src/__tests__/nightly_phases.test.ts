@@ -191,15 +191,20 @@ test('eager compacts mapped entries and folds stripped mood/dream evidence into 
   }));
   (runCompact as jest.Mock).mockResolvedValue('safe compacted profile');
 
-  await expect(runEagerPhase()).resolves.toBe(false);
+  await expect(runEagerPhase(new Date('2026-01-02T12:00:00Z'))).resolves.toBe(false);
   expect(runCompact).toHaveBeenCalledTimes(3);
   const yasminSource = (runCompact as jest.Mock).mock.calls[0][2];
   expect(yasminSource).toContain('Yasmin profile');
   expect(yasminSource).toContain('Happy mood');
   expect(yasminSource).toContain('Dream self-concept');
-  expect(runCompact).toHaveBeenNthCalledWith(1, 'yasmin', undefined, yasminSource);
-  expect(runCompact).toHaveBeenNthCalledWith(2, 'person', 'Alice', 'Alice profile\n');
-  expect(runCompact).toHaveBeenNthCalledWith(3, 'family', undefined, 'Family profile\n');
+  expect(runCompact).toHaveBeenNthCalledWith(1, 'yasmin', undefined, yasminSource, undefined);
+  // Alice has no archived journals in this fixture, so her topic-cooldown context carries the
+  // run date and an empty active-chat-day set.
+  expect(runCompact).toHaveBeenNthCalledWith(2, 'person', 'Alice', 'Alice profile\n', {
+    runDate: '2026-01-02',
+    activeChatDates: new Set()
+  });
+  expect(runCompact).toHaveBeenNthCalledWith(3, 'family', undefined, 'Family profile\n', undefined);
   for (const call of (runCompact as jest.Mock).mock.calls) {
     expect(call[2]).not.toContain('private secret');
     expect(call[2]).not.toContain('PRIVACY:SENSITIVE');

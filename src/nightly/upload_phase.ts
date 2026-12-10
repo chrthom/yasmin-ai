@@ -6,6 +6,7 @@ import {
 } from '../database/models/memory_archive.model';
 import { deleteDocument, LibraryDocument, listDocuments, replaceDocument } from '../mistral/mistral_api';
 import { stripSensitive } from './privacy';
+import { stripJournalChatDates } from './cooldown';
 
 /**
  * Uploads unsynced archive versions and reconciles orphaned or duplicate library documents.
@@ -30,7 +31,12 @@ export async function runUploadPhase(): Promise<{ anyUploadFailed: boolean; anyD
   for (const row of unsynced) {
     try {
       // The local archive retains sensitive passages, but the library must not receive them.
-      const uploadContent = stripSensitive(row.content);
+      // Internal journal chatDates headers are also stripped so neither RAG nor the
+      // empty-after-stripping check below sees the metadata.
+      const rawForUpload = row.filePath.startsWith('journals/')
+        ? stripJournalChatDates(row.content)
+        : row.content;
+      const uploadContent = stripSensitive(rawForUpload);
       // Mistral rejects empty uploads with HTTP 400; skip files with nothing to say, not mark partial.
       if (uploadContent.trim().length === 0) {
         console.log('INFO Skipping upload of empty file "' + row.filePath + '"');

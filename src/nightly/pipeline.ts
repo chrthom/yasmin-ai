@@ -38,6 +38,7 @@ import { runDreamPhase } from './dream_phase';
 import { runEagerPhase } from './eager_phase';
 import { runReviewPhase } from './review_phase';
 import { runUploadPhase } from './upload_phase';
+import { extractConversationUserDates, stampJournalChatDates } from './cooldown';
 import { sanitizeForPath } from '../strings';
 import { decayMoodFile } from './mood';
 import { deleteConversation, getConversationMessages, listConversations } from '../mistral/mistral_api';
@@ -129,7 +130,7 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
     // Resume model + Phase 1 -- Collect
     // -----------------------------------------------------------------------
     const orphan = await findRunningJob();
-    let conversations: { id: string; name: string }[];
+    let conversations: { id: string; name: string; updatedAt?: string }[];
     const skippedIds: string[] = [];
     // The watermark for the NEXT run must reflect when THIS run's Phase-1 snapshot was taken, not
     // when the job finishes minutes later -- otherwise conversations updated in that gap are
@@ -157,7 +158,7 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
       conversations = orphan.processedConversationIds.map(id => {
         const found = listedById.get(id);
         if (found) {
-          return { id, name: found.name || id };
+          return { id, name: found.name || id, updatedAt: found.updatedAt };
         }
         console.warn(
           'WARN Resumed conversation ' + id + ' not found in listing; using id as placeholder name'
@@ -185,7 +186,7 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
         });
       }
 
-      conversations = filtered.map(c => ({ id: c.id, name: c.name || c.id }));
+      conversations = filtered.map(c => ({ id: c.id, name: c.name || c.id, updatedAt: c.updatedAt }));
     }
 
     // -----------------------------------------------------------------------
@@ -276,6 +277,7 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
         let journalText: string;
         try {
           const messages = await getConversationMessages(conv.id);
+          const chatDates = extractConversationUserDates(messages, conv.updatedAt);
           const transcript = buildTranscript(messages);
           const textPartCount = messages.reduce(
             (n, m) => n + (Array.isArray(m.content) ? m.content.filter(p => p?.type === 'text').length : 0),
@@ -285,8 +287,9 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
             `DEBUG Journal transcript for ${conv.name} (${conv.id}): ` +
               `${messages.length} messages, ${textPartCount} text parts, ${transcript.length} chars`
           );
-          journalText = await runJournal(conv.name, transcript);
-          console.log(`DEBUG Journal entry for ${conv.name} (${conv.id}): ${journalText.length} chars`);
+          const generatedJournal = await runJournal(conv.name, transcript);
+          console.log(`DEBUG Journal entry for ${conv.name} (${conv.id}): ${generatedJournal.length} chars`);
+          journalText = stampJournalChatDates(generatedJournal, chatDates);
         } catch (error) {
           skippedIds.push(conv.id);
           await updateJobLog(jobId, { skippedConversationIds: skippedIds });
@@ -384,7 +387,7 @@ export async function runNightlyPipeline(): Promise<PipelineResult> {
     // NOTE: this phase's upserts are NOT counted into the job log's filesUpdated/filesCreated --
     // it unconditionally rewrites every current file every night regardless of whether anything
     // actually changed, so it is not a meaningful "how much changed" signal (see Phase 4, which is).
-    const anyEagerFailed = await runEagerPhase();
+    const anyEagerFailed = await runEagerPhase(collectedAt);
     await updateJobLog(jobId, { lastCompletedPhase: '7-eager' });
     // -----------------------------------------------------------------------
     // Phase 8 -- Pending-notes reset (outbox)
