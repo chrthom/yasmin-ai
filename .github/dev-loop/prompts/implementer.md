@@ -15,6 +15,13 @@ relevant source; implement; then reserve roughly the last 20% of the time for `n
 within the budget, stop early and end with `WALL: <reason>` — a deliberate stop produces a useful
 escalation; a budget hit does not.
 
+Token spend is cumulative: each step re-sends your whole context, so everything you pull in
+(issue comments, source files, command output) is charged again on every remaining step. Keep
+the context lean — pipe verbose commands through `tail`, with `set -o pipefail` first so a
+failing check's exit code survives the pipe (e.g. `set -o pipefail; npm test 2>&1 | tail -n 100`;
+a plain pipeline returns tail's status and makes failures look like passes),
+never dump build logs or full test-suite output you do not need, and read large files in slices.
+
 When a tool call is denied or fails repeatedly, do not retry the same call: the approval mode is
 fixed for this run. Change approach or stop with `WALL: <reason>`.
 
@@ -41,7 +48,7 @@ fixed for this run. Change approach or stop with `WALL: <reason>`.
 
 ## Hard rules
 
-Never open a draft PR, never merge, never force-push, never push to `main`.
+Never open a draft PR, never merge, never force-push, never push to `main`, never change issue statuses.
 
 ## Outcome contract
 
